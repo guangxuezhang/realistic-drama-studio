@@ -124,7 +124,36 @@ def send(call,name,data,revision=None):
     call(contents(name),body)
     if call(contents(name),raw=True)!=data:raise ValueError("readback")
 
+def validate_codes(codes):
+    if not isinstance(codes,dict):raise ValueError("codes")
+    for k,v in codes.items():
+        safe(k)
+        if not isinstance(v,str) or not re.fullmatch(r"XS[0-9]{3,10}",v) or v!=f"XS{int(v[2:]):03d}" or v=="XS000":
+            raise ValueError("invalid code")
+    if len(set(codes.values()))!=len(codes):raise ValueError("duplicate code")
+    return codes
+
+def codes_for(root):
+    path=root/"numbers.map"
+    return validate_codes(json.loads(path.read_bytes())) if path.exists() else {}
+
+def numbered(root):
+    result=catalog(root)
+    codes=codes_for(root)
+    for row in result["cases"]:
+        row["code"]=codes.get(row["id"],"LOCAL-"+row["id"][:12].upper())
+    return result
+
+def by_code(root,value):
+    value=value.strip().upper()
+    match=re.fullmatch(r"(?:XS[- ]?)?([0-9]{1,10})",value)
+    if match:value=f"XS{int(match[1]):03d}"
+    rows=[r for r in numbered(root)["cases"] if r["code"]==value]
+    if len(rows)!=1:raise ValueError("编号不存在或不唯一，请同步后核对。")
+    return rows[0]
+
 def exchange(root,call,writer):
+    index={}
     revision=None
     try:
         info=call(contents(INDEX))
@@ -136,6 +165,9 @@ def exchange(root,call,writer):
         if not writer or ex.code!=404:raise
         remote={}
     if not isinstance(remote,dict):raise ValueError("cases")
+    codes=validate_codes(index.get("codes",{})).copy()
+    if codes.keys()-remote.keys():raise ValueError("unknown case")
+    if any(codes.get(k)!=v for k,v in codes_for(root).items()):raise ValueError("编号变动，保留原映射")
     local=catalog(root)
     if local["errors"]:raise ValueError("local")
     current={r["id"]:sha(encode(r)) for r in local["cases"]}
@@ -159,8 +191,14 @@ def exchange(root,call,writer):
                 if ex.code!=404:raise
                 send(call,h+".json",encode(r))
         current={k:h for k,h in current.items() if (root/"approved"/k).exists()}
-        if current.keys()-remote.keys():
-            send(call,INDEX,encode(dict(format="real-2",cases={**remote,**current})),revision)
+        combined={**remote,**current}
+        last=max((int(v[2:]) for v in codes.values()),default=0)
+        for k in sorted(combined.keys()-codes.keys()):
+            last+=1
+            codes[k]=f"XS{last:03d}"
+        if current.keys()-remote.keys() or codes!=index.get("codes",{}):
+            send(call,INDEX,encode(dict(format="real-2",cases=combined,codes=codes)),revision)
+    put(root/"numbers.map",encode(codes))
     return len(remote.keys()|current.keys())
 
 def run_sync(root):
@@ -199,7 +237,7 @@ def register_real_library(app, data, origin):
                 state["role"]=json.loads(dp((root/"access.bin").read_bytes(),False))["role"]
             if (root/"sync.state").exists():state.update(json.loads((root/"sync.state").read_bytes()))
         except Exception:state["status"]="error"
-        return dict(catalog(root),sync=state)
+        return dict(numbered(root),sync=state)
 
     @app.post("/short-drama-api/library/real/sync")
     def refresh(request: Request, body:dict):
@@ -209,7 +247,7 @@ def register_real_library(app, data, origin):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["publish","search","review","master","sync"])
+    parser.add_argument("action", choices=["publish","search","review","master","sync","get"])
     parser.add_argument("value", nargs="?", default="")
     parser.add_argument("--name")
     parser.add_argument("--public",action="store_true")
@@ -225,10 +263,14 @@ if __name__ == "__main__":
         put(folder/"access.bin",dp(encode(dict(role="master",token=token)),True))
         print(run_sync(folder))
     elif args.action=="sync":print(run_sync(folder))
+    elif args.action=="get":
+        try:row=by_code(folder,args.value)
+        except ValueError as ex:parser.error(str(ex))
+        print(json.dumps({k:v for k,v in row.items() if k!="photos"}|{"shots":[p["caption"] for p in row["photos"]]},ensure_ascii=False,indent=2))
     elif args.action == "search":
-        for row in catalog(folder)["cases"]:
+        for row in numbered(folder)["cases"]:
             if args.value in json.dumps({k:v for k,v in row.items() if k!="photos"},ensure_ascii=False):
-                print(row["name"], row["kind"], row["source"], row["plot"], *row["parts"], sep="\n")
+                print(row["code"], row["name"], row["kind"], row["source"], row["plot"], *row["parts"], sep="\n")
     else:
         doc = check(json.loads(Path(args.value).read_bytes()))
         if args.action == "review":
@@ -244,3 +286,4 @@ if __name__ == "__main__":
                 put(folder/"approved"/key(doc),b"public")
                 print("sync",run_sync(folder) if (folder/"access.bin").exists() else "no publisher")
             else:print("local only")
+            print(by_code(folder,codes_for(folder).get(key(doc),"LOCAL-"+key(doc)[:12].upper()))["code"])
